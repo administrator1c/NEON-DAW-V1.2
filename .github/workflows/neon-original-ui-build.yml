@@ -1,0 +1,824 @@
+name: NEON DAW - Original UI 120 FPS
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Choose output'
+        type: choice
+        default: android
+        options: [android, ios, windows, web, source, all]
+      full_android:
+        description: 'Also build APK including sound library'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  SOURCE_REPO: daijro/honeydew
+  SOURCE_REF: f2d8aa2abf9f1349e364bde1d5abd749578ed321
+  TRUNK_VERSION: v0.21.14
+  BINARYEN_VERSION: version_133
+
+jobs:
+  android:
+    if: ${{ inputs.platform == 'android' || inputs.platform == 'all' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_REF }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Apply NEON DAW source modifications
+        shell: bash
+        run: |
+          cat > neon-patch.py <<'NEON_PATCH_EOF'
+          #!/usr/bin/env python3
+          # SPDX-License-Identifier: GPL-3.0-or-later
+          """Apply the NEON DAW fork changes to Honeydew 0.5.6. No network access required."""
+          import argparse
+          from pathlib import Path
+          
+          parser = argparse.ArgumentParser(description=__doc__)
+          parser.add_argument('root', nargs='?', default='.')
+          args = parser.parse_args()
+          root = Path(args.root).resolve()
+          if '[package]\nname = "honeydew"\nversion = "0.5.6"' not in (root / 'Cargo.toml').read_text(encoding='utf-8'):
+              raise SystemExit('Expected Honeydew 0.5.6 source root')
+          
+          # Stage changes in memory, checking every anchor before writing anything.
+          files = {}
+          def change(path, old, new):
+              text = files.get(path)
+              if text is None:
+                  text = (root / path).read_text(encoding='utf-8')
+              if new in text:
+                  return
+              if old not in text:
+                  raise SystemExit(f'Unexpected source: {path}: {old!r}')
+              if text.count(old) != 1:
+                  raise SystemExit(f'Ambiguous anchor in {path}: {old!r}')
+              files[path] = text.replace(old, new, 1)
+          
+          change('src/lib.rs', 'pub const APP_NAME: &str = "Honeydew";', 'pub const APP_NAME: &str = "NEON DAW";')
+          # Avoid taking ownership of the original application's legacy folder on desktop.
+          change('src/lib.rs', 'pub const LEGACY_APP_NAME: &str = "Studio";', 'pub const LEGACY_APP_NAME: &str = "NEON DAW Legacy";')
+          # Preserve all upstream theme definitions and the Classic Gray default.
+          change('src/settings.rs', 'check_updates: true,', 'check_updates: false,')
+          change('src/settings.rs', 'let app_dir = "honeydew";', 'let app_dir = "neon-daw";')
+          change('src/settings.rs', 'let app_dir = "Honeydew";', 'let app_dir = "NEON DAW";')
+          # The migration test constructs the legacy directory explicitly; use the renamed constants.
+          change('src/settings.rs', 'let old = dir.join("Studio");', 'let old = dir.join(crate::LEGACY_APP_NAME);')
+          change('src/settings.rs', 'assert!(dir.join("Honeydew").join("storage.json").is_file());', 'assert!(dir.join(crate::APP_NAME).join("storage.json").is_file());')
+          change('src/update.rs', 'const LATEST: &str = "https://api.github.com/repos/daijro/honeydew/releases/latest";', 'const LATEST: Option<&str> = option_env!("NEON_UPDATE_URL");')
+          change('src/update.rs', 'let found = api::<Release>(LATEST);', '''let found = match LATEST {
+                      Some(url) => api::<Release>(url),
+                      None => Err(io::Error::other("NEON DAW: app updates are not configured; rebuild from your fork.")),
+                  };''')
+          change('src/update.rs', 'pub const CACHE: &str = "update.json";', 'pub const CACHE: &str = "neon-update.json";')
+          change('android/app/build.gradle', "applicationId = 'dev.daijro.honeydew'", "applicationId = 'com.neondaw.studio'")
+          change('android/app/build.gradle', "resValue 'string', 'app_name', 'Honeydew'", "resValue 'string', 'app_name', 'NEON DAW'")
+          change('android/app/build.gradle', "resValue 'string', 'app_name', 'Honeydew Debug'", "resValue 'string', 'app_name', 'NEON DAW Debug'")
+          change('tools/ios-dist.sh', '<key>CFBundleIdentifier</key><string>dev.daijro.honeydew</string>', '<key>CFBundleIdentifier</key><string>com.neondaw.studio</string>')
+          change('tools/ios-dist.sh', '<key>CFBundleName</key><string>Honeydew</string>', '<key>CFBundleName</key><string>NEON DAW</string>')
+          change('tools/ios-dist.sh', '<key>CFBundleDisplayName</key><string>Honeydew</string>', '<key>CFBundleDisplayName</key><string>NEON DAW</string>')
+          change('tools/ios-dist.sh', 'Honeydew uses the microphone to record audio into your songs.', 'NEON DAW uses the microphone to record audio into your songs.')
+          change('index.html', '<title>Honeydew</title>', '<title>NEON DAW</title>')
+          change('index.html', 'Honeydew needs a newer browser:', 'NEON DAW needs a newer browser:')
+          
+          # NEON Performance: mobile-only defaults; settings remain reversible.
+          change('src/settings.rs', '            animations: true,', '            animations: !cfg!(any(target_os = "android", target_os = "ios")),')
+          change('src/settings.rs', '            inertia: true,', '            inertia: !cfg!(any(target_os = "android", target_os = "ios")),')
+          change('src/settings.rs', 'assert!(d.animations && d.inertia);', '''let desktop_defaults = !cfg!(any(target_os = "android", target_os = "ios"));
+                  assert_eq!(d.animations, desktop_defaults);
+                  assert_eq!(d.inertia, desktop_defaults);''')
+          # NEON 120: scheduled mobile UI redraws, independent of animation settings.
+          # Audio processing is unchanged; egui/OS vsync and available CPU determine real FPS.
+          change('src/app.rs', 'let left = (1.0 / 60.0 - begun.elapsed().as_secs_f32()).max(0.0);', 'let left = (1.0 / 120.0 - begun.elapsed().as_secs_f32()).max(0.0);')
+          change('src/app.rs', '/// #172: a phone redraws the playing song at most 60 times a second (not at every refresh of its 120 or 144 Hz screen),', '/// NEON: a phone targets 120 scheduled redraws per second during playback,')
+          change('src/app.rs', '    // The next frame is due a 60th of a second after this one began. egui takes its predicted frame time (a 60th) off\n    // a delay, so a delay of a 60th alone would be none.', '    // The next frame is due 1/120 second after this one began. egui subtracts its predicted frame time\n    // from a requested delay, so compensate for that subtraction.')
+          # Android: request a supported ~120 Hz mode at the current resolution, not a forced overclock.
+          change('android/app/src/main/java/dev/daijro/honeydew/HoneydewActivity.java', '        super.onCreate(state);\n        hideSystemBars();', """        super.onCreate(state);
+                  prefer120Hz();
+                  hideSystemBars();""")
+          change('android/app/src/main/java/dev/daijro/honeydew/HoneydewActivity.java', '    // Wired, USB or Bluetooth headphones.', """    // Prefer a supported 120 Hz mode without changing physical resolution.
+              // The operating system can override this request for power or thermal policy.
+              @SuppressWarnings("deprecation")
+              private void prefer120Hz() {
+                  android.view.Display display = getWindowManager().getDefaultDisplay();
+                  if (display == null) return;
+                  android.view.Display.Mode current = display.getMode();
+                  for (android.view.Display.Mode mode : display.getSupportedModes()) {
+                      if (mode.getPhysicalWidth() == current.getPhysicalWidth()
+                              && mode.getPhysicalHeight() == current.getPhysicalHeight()
+                              && Math.abs(mode.getRefreshRate() - 120.0f) < 1.0f) {
+                          WindowManager.LayoutParams params = getWindow().getAttributes();
+                          params.preferredDisplayModeId = mode.getModeId();
+                          getWindow().setAttributes(params);
+                          return;
+                      }
+                  }
+              }
+          
+              // Wired, USB or Bluetooth headphones.""")
+          # iOS: opt out of the default 60 Hz Core Animation limit on supported ProMotion iPhones.
+          change('tools/ios-dist.sh', '    <key>MinimumOSVersion</key><string>$IPHONEOS_DEPLOYMENT_TARGET</string>', '    <key>CADisableMinimumFrameDurationOnPhone</key><true/>\n    <key>MinimumOSVersion</key><string>$IPHONEOS_DEPLOYMENT_TARGET</string>')
+          
+          files['NEON-CHANGES.md'] = '''# NEON DAW — downstream modification of Honeydew 0.5.6
+          
+          Upstream: https://github.com/daijro/honeydew
+          Baseline commit: f2d8aa2abf9f1349e364bde1d5abd749578ed321
+          Original copyright: The Honeydew contributors and credited third parties.
+          License: GPL-3.0-or-later. See LICENSE and THIRD_PARTY_NOTICES.md.
+          
+          Changes dated 2026-12-06: NEON DAW app display names, Android application ID,
+          iOS bundle ID, original Classic Gray theme and upstream UI, separate desktop settings
+          and control token paths, and opt-in downstream app updater. Upstream sound
+          library endpoints remain available. Internal crate names, native library names,
+          project codecs, audio processing, plugins and original credits are retained.
+          NEON 120 FPS: on Android/iOS new installs default to animations and inertia off,
+          with CPU/RAM meters retained and with a 120 Hz scheduled playback redraw target. Android
+          requests a matching 120 Hz display mode when available; iOS opts into high refresh
+          via its Info.plist. Existing saved settings are honored. Audio rendering,
+          callback buffers, DSP, exports and project formats are unchanged. No benchmark yet.
+          This is independent of Image-Line and not an official FL Studio product.
+          '''
+          for path, value in files.items():
+              (root / path).write_text(value, encoding='utf-8', newline='\n')
+              print('Modified:', path)
+          NEON_PATCH_EOF
+          python neon-patch.py .
+      - uses: dtolnay/rust-toolchain@1.91.0
+        with:
+          targets: aarch64-linux-android, armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-arm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Install Android build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev unzip
+          sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.0.13004108'
+          cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Restore debug signing identity
+        uses: actions/cache@v4
+        with:
+          path: android/debug.keystore
+          key: neon-daw-debug-keystore-v1
+      - name: Build base APK
+        run: |
+          test -f Cargo.toml && test -f tools/android-dist.sh
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.0.13004108"
+          tools/android-dist.sh --base
+      - name: Upload base APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: NEON-DAW-Android-base
+          path: target/honeydew-android-*-arm-base-debug.apk
+          if-no-files-found: error
+          compression-level: 0
+      - name: Build full APK
+        if: ${{ inputs.full_android }}
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.0.13004108"
+          tools/android-dist.sh
+      - name: Upload full APK
+        if: ${{ inputs.full_android }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: NEON-DAW-Android-full
+          path: target/honeydew-android-*-arm-debug.apk
+          if-no-files-found: error
+          compression-level: 0
+
+  ios:
+    if: ${{ inputs.platform == 'ios' || inputs.platform == 'all' }}
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_REF }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Apply NEON DAW source modifications
+        shell: bash
+        run: |
+          cat > neon-patch.py <<'NEON_PATCH_EOF'
+          #!/usr/bin/env python3
+          # SPDX-License-Identifier: GPL-3.0-or-later
+          """Apply the NEON DAW fork changes to Honeydew 0.5.6. No network access required."""
+          import argparse
+          from pathlib import Path
+          
+          parser = argparse.ArgumentParser(description=__doc__)
+          parser.add_argument('root', nargs='?', default='.')
+          args = parser.parse_args()
+          root = Path(args.root).resolve()
+          if '[package]\nname = "honeydew"\nversion = "0.5.6"' not in (root / 'Cargo.toml').read_text(encoding='utf-8'):
+              raise SystemExit('Expected Honeydew 0.5.6 source root')
+          
+          # Stage changes in memory, checking every anchor before writing anything.
+          files = {}
+          def change(path, old, new):
+              text = files.get(path)
+              if text is None:
+                  text = (root / path).read_text(encoding='utf-8')
+              if new in text:
+                  return
+              if old not in text:
+                  raise SystemExit(f'Unexpected source: {path}: {old!r}')
+              if text.count(old) != 1:
+                  raise SystemExit(f'Ambiguous anchor in {path}: {old!r}')
+              files[path] = text.replace(old, new, 1)
+          
+          change('src/lib.rs', 'pub const APP_NAME: &str = "Honeydew";', 'pub const APP_NAME: &str = "NEON DAW";')
+          # Avoid taking ownership of the original application's legacy folder on desktop.
+          change('src/lib.rs', 'pub const LEGACY_APP_NAME: &str = "Studio";', 'pub const LEGACY_APP_NAME: &str = "NEON DAW Legacy";')
+          # Preserve all upstream theme definitions and the Classic Gray default.
+          change('src/settings.rs', 'check_updates: true,', 'check_updates: false,')
+          change('src/settings.rs', 'let app_dir = "honeydew";', 'let app_dir = "neon-daw";')
+          change('src/settings.rs', 'let app_dir = "Honeydew";', 'let app_dir = "NEON DAW";')
+          # The migration test constructs the legacy directory explicitly; use the renamed constants.
+          change('src/settings.rs', 'let old = dir.join("Studio");', 'let old = dir.join(crate::LEGACY_APP_NAME);')
+          change('src/settings.rs', 'assert!(dir.join("Honeydew").join("storage.json").is_file());', 'assert!(dir.join(crate::APP_NAME).join("storage.json").is_file());')
+          change('src/update.rs', 'const LATEST: &str = "https://api.github.com/repos/daijro/honeydew/releases/latest";', 'const LATEST: Option<&str> = option_env!("NEON_UPDATE_URL");')
+          change('src/update.rs', 'let found = api::<Release>(LATEST);', '''let found = match LATEST {
+                      Some(url) => api::<Release>(url),
+                      None => Err(io::Error::other("NEON DAW: app updates are not configured; rebuild from your fork.")),
+                  };''')
+          change('src/update.rs', 'pub const CACHE: &str = "update.json";', 'pub const CACHE: &str = "neon-update.json";')
+          change('android/app/build.gradle', "applicationId = 'dev.daijro.honeydew'", "applicationId = 'com.neondaw.studio'")
+          change('android/app/build.gradle', "resValue 'string', 'app_name', 'Honeydew'", "resValue 'string', 'app_name', 'NEON DAW'")
+          change('android/app/build.gradle', "resValue 'string', 'app_name', 'Honeydew Debug'", "resValue 'string', 'app_name', 'NEON DAW Debug'")
+          change('tools/ios-dist.sh', '<key>CFBundleIdentifier</key><string>dev.daijro.honeydew</string>', '<key>CFBundleIdentifier</key><string>com.neondaw.studio</string>')
+          change('tools/ios-dist.sh', '<key>CFBundleName</key><string>Honeydew</string>', '<key>CFBundleName</key><string>NEON DAW</string>')
+          change('tools/ios-dist.sh', '<key>CFBundleDisplayName</key><string>Honeydew</string>', '<key>CFBundleDisplayName</key><string>NEON DAW</string>')
+          change('tools/ios-dist.sh', 'Honeydew uses the microphone to record audio into your songs.', 'NEON DAW uses the microphone to record audio into your songs.')
+          change('index.html', '<title>Honeydew</title>', '<title>NEON DAW</title>')
+          change('index.html', 'Honeydew needs a newer browser:', 'NEON DAW needs a newer browser:')
+          
+          # NEON Performance: mobile-only defaults; settings remain reversible.
+          change('src/settings.rs', '            animations: true,', '            animations: !cfg!(any(target_os = "android", target_os = "ios")),')
+          change('src/settings.rs', '            inertia: true,', '            inertia: !cfg!(any(target_os = "android", target_os = "ios")),')
+          change('src/settings.rs', 'assert!(d.animations && d.inertia);', '''let desktop_defaults = !cfg!(any(target_os = "android", target_os = "ios"));
+                  assert_eq!(d.animations, desktop_defaults);
+                  assert_eq!(d.inertia, desktop_defaults);''')
+          # NEON 120: scheduled mobile UI redraws, independent of animation settings.
+          # Audio processing is unchanged; egui/OS vsync and available CPU determine real FPS.
+          change('src/app.rs', 'let left = (1.0 / 60.0 - begun.elapsed().as_secs_f32()).max(0.0);', 'let left = (1.0 / 120.0 - begun.elapsed().as_secs_f32()).max(0.0);')
+          change('src/app.rs', '/// #172: a phone redraws the playing song at most 60 times a second (not at every refresh of its 120 or 144 Hz screen),', '/// NEON: a phone targets 120 scheduled redraws per second during playback,')
+          change('src/app.rs', '    // The next frame is due a 60th of a second after this one began. egui takes its predicted frame time (a 60th) off\n    // a delay, so a delay of a 60th alone would be none.', '    // The next frame is due 1/120 second after this one began. egui subtracts its predicted frame time\n    // from a requested delay, so compensate for that subtraction.')
+          # Android: request a supported ~120 Hz mode at the current resolution, not a forced overclock.
+          change('android/app/src/main/java/dev/daijro/honeydew/HoneydewActivity.java', '        super.onCreate(state);\n        hideSystemBars();', """        super.onCreate(state);
+                  prefer120Hz();
+                  hideSystemBars();""")
+          change('android/app/src/main/java/dev/daijro/honeydew/HoneydewActivity.java', '    // Wired, USB or Bluetooth headphones.', """    // Prefer a supported 120 Hz mode without changing physical resolution.
+              // The operating system can override this request for power or thermal policy.
+              @SuppressWarnings("deprecation")
+              private void prefer120Hz() {
+                  android.view.Display display = getWindowManager().getDefaultDisplay();
+                  if (display == null) return;
+                  android.view.Display.Mode current = display.getMode();
+                  for (android.view.Display.Mode mode : display.getSupportedModes()) {
+                      if (mode.getPhysicalWidth() == current.getPhysicalWidth()
+                              && mode.getPhysicalHeight() == current.getPhysicalHeight()
+                              && Math.abs(mode.getRefreshRate() - 120.0f) < 1.0f) {
+                          WindowManager.LayoutParams params = getWindow().getAttributes();
+                          params.preferredDisplayModeId = mode.getModeId();
+                          getWindow().setAttributes(params);
+                          return;
+                      }
+                  }
+              }
+          
+              // Wired, USB or Bluetooth headphones.""")
+          # iOS: opt out of the default 60 Hz Core Animation limit on supported ProMotion iPhones.
+          change('tools/ios-dist.sh', '    <key>MinimumOSVersion</key><string>$IPHONEOS_DEPLOYMENT_TARGET</string>', '    <key>CADisableMinimumFrameDurationOnPhone</key><true/>\n    <key>MinimumOSVersion</key><string>$IPHONEOS_DEPLOYMENT_TARGET</string>')
+          
+          files['NEON-CHANGES.md'] = '''# NEON DAW — downstream modification of Honeydew 0.5.6
+          
+          Upstream: https://github.com/daijro/honeydew
+          Baseline commit: f2d8aa2abf9f1349e364bde1d5abd749578ed321
+          Original copyright: The Honeydew contributors and credited third parties.
+          License: GPL-3.0-or-later. See LICENSE and THIRD_PARTY_NOTICES.md.
+          
+          Changes dated 2026-12-06: NEON DAW app display names, Android application ID,
+          iOS bundle ID, original Classic Gray theme and upstream UI, separate desktop settings
+          and control token paths, and opt-in downstream app updater. Upstream sound
+          library endpoints remain available. Internal crate names, native library names,
+          project codecs, audio processing, plugins and original credits are retained.
+          NEON 120 FPS: on Android/iOS new installs default to animations and inertia off,
+          with CPU/RAM meters retained and with a 120 Hz scheduled playback redraw target. Android
+          requests a matching 120 Hz display mode when available; iOS opts into high refresh
+          via its Info.plist. Existing saved settings are honored. Audio rendering,
+          callback buffers, DSP, exports and project formats are unchanged. No benchmark yet.
+          This is independent of Image-Line and not an official FL Studio product.
+          '''
+          for path, value in files.items():
+              (root / path).write_text(value, encoding='utf-8', newline='\n')
+              print('Modified:', path)
+          NEON_PATCH_EOF
+          python neon-patch.py .
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+      - name: Build IPA (not provisioned)
+        run: tools/ios-dist.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NEON-DAW-iOS-no-sounds
+          path: target/honeydew-ios-*-no-sounds.ipa
+          if-no-files-found: error
+          compression-level: 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NEON-DAW-iOS-full
+          path: |
+            target/honeydew-ios-*.ipa
+            !target/honeydew-ios-*-no-sounds.ipa
+          if-no-files-found: error
+          compression-level: 0
+
+  windows:
+    if: ${{ inputs.platform == 'windows' || inputs.platform == 'all' }}
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_REF }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Apply NEON DAW source modifications
+        shell: bash
+        run: |
+          cat > neon-patch.py <<'NEON_PATCH_EOF'
+          #!/usr/bin/env python3
+          # SPDX-License-Identifier: GPL-3.0-or-later
+          """Apply the NEON DAW fork changes to Honeydew 0.5.6. No network access required."""
+          import argparse
+          from pathlib import Path
+          
+          parser = argparse.ArgumentParser(description=__doc__)
+          parser.add_argument('root', nargs='?', default='.')
+          args = parser.parse_args()
+          root = Path(args.root).resolve()
+          if '[package]\nname = "honeydew"\nversion = "0.5.6"' not in (root / 'Cargo.toml').read_text(encoding='utf-8'):
+              raise SystemExit('Expected Honeydew 0.5.6 source root')
+          
+          # Stage changes in memory, checking every anchor before writing anything.
+          files = {}
+          def change(path, old, new):
+              text = files.get(path)
+              if text is None:
+                  text = (root / path).read_text(encoding='utf-8')
+              if new in text:
+                  return
+              if old not in text:
+                  raise SystemExit(f'Unexpected source: {path}: {old!r}')
+              if text.count(old) != 1:
+                  raise SystemExit(f'Ambiguous anchor in {path}: {old!r}')
+              files[path] = text.replace(old, new, 1)
+          
+          change('src/lib.rs', 'pub const APP_NAME: &str = "Honeydew";', 'pub const APP_NAME: &str = "NEON DAW";')
+          # Avoid taking ownership of the original application's legacy folder on desktop.
+          change('src/lib.rs', 'pub const LEGACY_APP_NAME: &str = "Studio";', 'pub const LEGACY_APP_NAME: &str = "NEON DAW Legacy";')
+          # Preserve all upstream theme definitions and the Classic Gray default.
+          change('src/settings.rs', 'check_updates: true,', 'check_updates: false,')
+          change('src/settings.rs', 'let app_dir = "honeydew";', 'let app_dir = "neon-daw";')
+          change('src/settings.rs', 'let app_dir = "Honeydew";', 'let app_dir = "NEON DAW";')
+          # The migration test constructs the legacy directory explicitly; use the renamed constants.
+          change('src/settings.rs', 'let old = dir.join("Studio");', 'let old = dir.join(crate::LEGACY_APP_NAME);')
+          change('src/settings.rs', 'assert!(dir.join("Honeydew").join("storage.json").is_file());', 'assert!(dir.join(crate::APP_NAME).join("storage.json").is_file());')
+          change('src/update.rs', 'const LATEST: &str = "https://api.github.com/repos/daijro/honeydew/releases/latest";', 'const LATEST: Option<&str> = option_env!("NEON_UPDATE_URL");')
+          change('src/update.rs', 'let found = api::<Release>(LATEST);', '''let found = match LATEST {
+                      Some(url) => api::<Release>(url),
+                      None => Err(io::Error::other("NEON DAW: app updates are not configured; rebuild from your fork.")),
+                  };''')
+          change('src/update.rs', 'pub const CACHE: &str = "update.json";', 'pub const CACHE: &str = "neon-update.json";')
+          change('android/app/build.gradle', "applicationId = 'dev.daijro.honeydew'", "applicationId = 'com.neondaw.studio'")
+          change('android/app/build.gradle', "resValue 'string', 'app_name', 'Honeydew'", "resValue 'string', 'app_name', 'NEON DAW'")
+          change('android/app/build.gradle', "resValue 'string', 'app_name', 'Honeydew Debug'", "resValue 'string', 'app_name', 'NEON DAW Debug'")
+          change('tools/ios-dist.sh', '<key>CFBundleIdentifier</key><string>dev.daijro.honeydew</string>', '<key>CFBundleIdentifier</key><string>com.neondaw.studio</string>')
+          change('tools/ios-dist.sh', '<key>CFBundleName</key><string>Honeydew</string>', '<key>CFBundleName</key><string>NEON DAW</string>')
+          change('tools/ios-dist.sh', '<key>CFBundleDisplayName</key><string>Honeydew</string>', '<key>CFBundleDisplayName</key><string>NEON DAW</string>')
+          change('tools/ios-dist.sh', 'Honeydew uses the microphone to record audio into your songs.', 'NEON DAW uses the microphone to record audio into your songs.')
+          change('index.html', '<title>Honeydew</title>', '<title>NEON DAW</title>')
+          change('index.html', 'Honeydew needs a newer browser:', 'NEON DAW needs a newer browser:')
+          
+          # NEON Performance: mobile-only defaults; settings remain reversible.
+          change('src/settings.rs', '            animations: true,', '            animations: !cfg!(any(target_os = "android", target_os = "ios")),')
+          change('src/settings.rs', '            inertia: true,', '            inertia: !cfg!(any(target_os = "android", target_os = "ios")),')
+          change('src/settings.rs', 'assert!(d.animations && d.inertia);', '''let desktop_defaults = !cfg!(any(target_os = "android", target_os = "ios"));
+                  assert_eq!(d.animations, desktop_defaults);
+                  assert_eq!(d.inertia, desktop_defaults);''')
+          # NEON 120: scheduled mobile UI redraws, independent of animation settings.
+          # Audio processing is unchanged; egui/OS vsync and available CPU determine real FPS.
+          change('src/app.rs', 'let left = (1.0 / 60.0 - begun.elapsed().as_secs_f32()).max(0.0);', 'let left = (1.0 / 120.0 - begun.elapsed().as_secs_f32()).max(0.0);')
+          change('src/app.rs', '/// #172: a phone redraws the playing song at most 60 times a second (not at every refresh of its 120 or 144 Hz screen),', '/// NEON: a phone targets 120 scheduled redraws per second during playback,')
+          change('src/app.rs', '    // The next frame is due a 60th of a second after this one began. egui takes its predicted frame time (a 60th) off\n    // a delay, so a delay of a 60th alone would be none.', '    // The next frame is due 1/120 second after this one began. egui subtracts its predicted frame time\n    // from a requested delay, so compensate for that subtraction.')
+          # Android: request a supported ~120 Hz mode at the current resolution, not a forced overclock.
+          change('android/app/src/main/java/dev/daijro/honeydew/HoneydewActivity.java', '        super.onCreate(state);\n        hideSystemBars();', """        super.onCreate(state);
+                  prefer120Hz();
+                  hideSystemBars();""")
+          change('android/app/src/main/java/dev/daijro/honeydew/HoneydewActivity.java', '    // Wired, USB or Bluetooth headphones.', """    // Prefer a supported 120 Hz mode without changing physical resolution.
+              // The operating system can override this request for power or thermal policy.
+              @SuppressWarnings("deprecation")
+              private void prefer120Hz() {
+                  android.view.Display display = getWindowManager().getDefaultDisplay();
+                  if (display == null) return;
+                  android.view.Display.Mode current = display.getMode();
+                  for (android.view.Display.Mode mode : display.getSupportedModes()) {
+                      if (mode.getPhysicalWidth() == current.getPhysicalWidth()
+                              && mode.getPhysicalHeight() == current.getPhysicalHeight()
+                              && Math.abs(mode.getRefreshRate() - 120.0f) < 1.0f) {
+                          WindowManager.LayoutParams params = getWindow().getAttributes();
+                          params.preferredDisplayModeId = mode.getModeId();
+                          getWindow().setAttributes(params);
+                          return;
+                      }
+                  }
+              }
+          
+              // Wired, USB or Bluetooth headphones.""")
+          # iOS: opt out of the default 60 Hz Core Animation limit on supported ProMotion iPhones.
+          change('tools/ios-dist.sh', '    <key>MinimumOSVersion</key><string>$IPHONEOS_DEPLOYMENT_TARGET</string>', '    <key>CADisableMinimumFrameDurationOnPhone</key><true/>\n    <key>MinimumOSVersion</key><string>$IPHONEOS_DEPLOYMENT_TARGET</string>')
+          
+          files['NEON-CHANGES.md'] = '''# NEON DAW — downstream modification of Honeydew 0.5.6
+          
+          Upstream: https://github.com/daijro/honeydew
+          Baseline commit: f2d8aa2abf9f1349e364bde1d5abd749578ed321
+          Original copyright: The Honeydew contributors and credited third parties.
+          License: GPL-3.0-or-later. See LICENSE and THIRD_PARTY_NOTICES.md.
+          
+          Changes dated 2026-12-06: NEON DAW app display names, Android application ID,
+          iOS bundle ID, original Classic Gray theme and upstream UI, separate desktop settings
+          and control token paths, and opt-in downstream app updater. Upstream sound
+          library endpoints remain available. Internal crate names, native library names,
+          project codecs, audio processing, plugins and original credits are retained.
+          NEON 120 FPS: on Android/iOS new installs default to animations and inertia off,
+          with CPU/RAM meters retained and with a 120 Hz scheduled playback redraw target. Android
+          requests a matching 120 Hz display mode when available; iOS opts into high refresh
+          via its Info.plist. Existing saved settings are honored. Audio rendering,
+          callback buffers, DSP, exports and project formats are unchanged. No benchmark yet.
+          This is independent of Image-Line and not an official FL Studio product.
+          '''
+          for path, value in files.items():
+              (root / path).write_text(value, encoding='utf-8', newline='\n')
+              print('Modified:', path)
+          NEON_PATCH_EOF
+          python neon-patch.py .
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x86_64
+      - name: libclang
+        shell: pwsh
+        run: |
+          $llvm = 'C:\Program Files\LLVM\bin'
+          if (-not (Test-Path "$llvm\libclang.dll")) { choco install llvm -y --no-progress; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
+          "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+      - name: Build native executable
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bins
+      - name: Package desktop app
+        shell: bash
+        run: bash tools/package-desktop.sh honeydew-windows-x86_64 target/x86_64-pc-windows-msvc/release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NEON-DAW-Windows
+          path: honeydew-windows-x86_64*.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  web:
+    if: ${{ inputs.platform == 'web' || inputs.platform == 'all' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_REF }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Apply NEON DAW source modifications
+        shell: bash
+        run: |
+          cat > neon-patch.py <<'NEON_PATCH_EOF'
+          #!/usr/bin/env python3
+          # SPDX-License-Identifier: GPL-3.0-or-later
+          """Apply the NEON DAW fork changes to Honeydew 0.5.6. No network access required."""
+          import argparse
+          from pathlib import Path
+          
+          parser = argparse.ArgumentParser(description=__doc__)
+          parser.add_argument('root', nargs='?', default='.')
+          args = parser.parse_args()
+          root = Path(args.root).resolve()
+          if '[package]\nname = "honeydew"\nversion = "0.5.6"' not in (root / 'Cargo.toml').read_text(encoding='utf-8'):
+              raise SystemExit('Expected Honeydew 0.5.6 source root')
+          
+          # Stage changes in memory, checking every anchor before writing anything.
+          files = {}
+          def change(path, old, new):
+              text = files.get(path)
+              if text is None:
+                  text = (root / path).read_text(encoding='utf-8')
+              if new in text:
+                  return
+              if old not in text:
+                  raise SystemExit(f'Unexpected source: {path}: {old!r}')
+              if text.count(old) != 1:
+                  raise SystemExit(f'Ambiguous anchor in {path}: {old!r}')
+              files[path] = text.replace(old, new, 1)
+          
+          change('src/lib.rs', 'pub const APP_NAME: &str = "Honeydew";', 'pub const APP_NAME: &str = "NEON DAW";')
+          # Avoid taking ownership of the original application's legacy folder on desktop.
+          change('src/lib.rs', 'pub const LEGACY_APP_NAME: &str = "Studio";', 'pub const LEGACY_APP_NAME: &str = "NEON DAW Legacy";')
+          # Preserve all upstream theme definitions and the Classic Gray default.
+          change('src/settings.rs', 'check_updates: true,', 'check_updates: false,')
+          change('src/settings.rs', 'let app_dir = "honeydew";', 'let app_dir = "neon-daw";')
+          change('src/settings.rs', 'let app_dir = "Honeydew";', 'let app_dir = "NEON DAW";')
+          # The migration test constructs the legacy directory explicitly; use the renamed constants.
+          change('src/settings.rs', 'let old = dir.join("Studio");', 'let old = dir.join(crate::LEGACY_APP_NAME);')
+          change('src/settings.rs', 'assert!(dir.join("Honeydew").join("storage.json").is_file());', 'assert!(dir.join(crate::APP_NAME).join("storage.json").is_file());')
+          change('src/update.rs', 'const LATEST: &str = "https://api.github.com/repos/daijro/honeydew/releases/latest";', 'const LATEST: Option<&str> = option_env!("NEON_UPDATE_URL");')
+          change('src/update.rs', 'let found = api::<Release>(LATEST);', '''let found = match LATEST {
+                      Some(url) => api::<Release>(url),
+                      None => Err(io::Error::other("NEON DAW: app updates are not configured; rebuild from your fork.")),
+                  };''')
+          change('src/update.rs', 'pub const CACHE: &str = "update.json";', 'pub const CACHE: &str = "neon-update.json";')
+          change('android/app/build.gradle', "applicationId = 'dev.daijro.honeydew'", "applicationId = 'com.neondaw.studio'")
+          change('android/app/build.gradle', "resValue 'string', 'app_name', 'Honeydew'", "resValue 'string', 'app_name', 'NEON DAW'")
+          change('android/app/build.gradle', "resValue 'string', 'app_name', 'Honeydew Debug'", "resValue 'string', 'app_name', 'NEON DAW Debug'")
+          change('tools/ios-dist.sh', '<key>CFBundleIdentifier</key><string>dev.daijro.honeydew</string>', '<key>CFBundleIdentifier</key><string>com.neondaw.studio</string>')
+          change('tools/ios-dist.sh', '<key>CFBundleName</key><string>Honeydew</string>', '<key>CFBundleName</key><string>NEON DAW</string>')
+          change('tools/ios-dist.sh', '<key>CFBundleDisplayName</key><string>Honeydew</string>', '<key>CFBundleDisplayName</key><string>NEON DAW</string>')
+          change('tools/ios-dist.sh', 'Honeydew uses the microphone to record audio into your songs.', 'NEON DAW uses the microphone to record audio into your songs.')
+          change('index.html', '<title>Honeydew</title>', '<title>NEON DAW</title>')
+          change('index.html', 'Honeydew needs a newer browser:', 'NEON DAW needs a newer browser:')
+          
+          # NEON Performance: mobile-only defaults; settings remain reversible.
+          change('src/settings.rs', '            animations: true,', '            animations: !cfg!(any(target_os = "android", target_os = "ios")),')
+          change('src/settings.rs', '            inertia: true,', '            inertia: !cfg!(any(target_os = "android", target_os = "ios")),')
+          change('src/settings.rs', 'assert!(d.animations && d.inertia);', '''let desktop_defaults = !cfg!(any(target_os = "android", target_os = "ios"));
+                  assert_eq!(d.animations, desktop_defaults);
+                  assert_eq!(d.inertia, desktop_defaults);''')
+          # NEON 120: scheduled mobile UI redraws, independent of animation settings.
+          # Audio processing is unchanged; egui/OS vsync and available CPU determine real FPS.
+          change('src/app.rs', 'let left = (1.0 / 60.0 - begun.elapsed().as_secs_f32()).max(0.0);', 'let left = (1.0 / 120.0 - begun.elapsed().as_secs_f32()).max(0.0);')
+          change('src/app.rs', '/// #172: a phone redraws the playing song at most 60 times a second (not at every refresh of its 120 or 144 Hz screen),', '/// NEON: a phone targets 120 scheduled redraws per second during playback,')
+          change('src/app.rs', '    // The next frame is due a 60th of a second after this one began. egui takes its predicted frame time (a 60th) off\n    // a delay, so a delay of a 60th alone would be none.', '    // The next frame is due 1/120 second after this one began. egui subtracts its predicted frame time\n    // from a requested delay, so compensate for that subtraction.')
+          # Android: request a supported ~120 Hz mode at the current resolution, not a forced overclock.
+          change('android/app/src/main/java/dev/daijro/honeydew/HoneydewActivity.java', '        super.onCreate(state);\n        hideSystemBars();', """        super.onCreate(state);
+                  prefer120Hz();
+                  hideSystemBars();""")
+          change('android/app/src/main/java/dev/daijro/honeydew/HoneydewActivity.java', '    // Wired, USB or Bluetooth headphones.', """    // Prefer a supported 120 Hz mode without changing physical resolution.
+              // The operating system can override this request for power or thermal policy.
+              @SuppressWarnings("deprecation")
+              private void prefer120Hz() {
+                  android.view.Display display = getWindowManager().getDefaultDisplay();
+                  if (display == null) return;
+                  android.view.Display.Mode current = display.getMode();
+                  for (android.view.Display.Mode mode : display.getSupportedModes()) {
+                      if (mode.getPhysicalWidth() == current.getPhysicalWidth()
+                              && mode.getPhysicalHeight() == current.getPhysicalHeight()
+                              && Math.abs(mode.getRefreshRate() - 120.0f) < 1.0f) {
+                          WindowManager.LayoutParams params = getWindow().getAttributes();
+                          params.preferredDisplayModeId = mode.getModeId();
+                          getWindow().setAttributes(params);
+                          return;
+                      }
+                  }
+              }
+          
+              // Wired, USB or Bluetooth headphones.""")
+          # iOS: opt out of the default 60 Hz Core Animation limit on supported ProMotion iPhones.
+          change('tools/ios-dist.sh', '    <key>MinimumOSVersion</key><string>$IPHONEOS_DEPLOYMENT_TARGET</string>', '    <key>CADisableMinimumFrameDurationOnPhone</key><true/>\n    <key>MinimumOSVersion</key><string>$IPHONEOS_DEPLOYMENT_TARGET</string>')
+          
+          files['NEON-CHANGES.md'] = '''# NEON DAW — downstream modification of Honeydew 0.5.6
+          
+          Upstream: https://github.com/daijro/honeydew
+          Baseline commit: f2d8aa2abf9f1349e364bde1d5abd749578ed321
+          Original copyright: The Honeydew contributors and credited third parties.
+          License: GPL-3.0-or-later. See LICENSE and THIRD_PARTY_NOTICES.md.
+          
+          Changes dated 2026-12-06: NEON DAW app display names, Android application ID,
+          iOS bundle ID, original Classic Gray theme and upstream UI, separate desktop settings
+          and control token paths, and opt-in downstream app updater. Upstream sound
+          library endpoints remain available. Internal crate names, native library names,
+          project codecs, audio processing, plugins and original credits are retained.
+          NEON 120 FPS: on Android/iOS new installs default to animations and inertia off,
+          with CPU/RAM meters retained and with a 120 Hz scheduled playback redraw target. Android
+          requests a matching 120 Hz display mode when available; iOS opts into high refresh
+          via its Info.plist. Existing saved settings are honored. Audio rendering,
+          callback buffers, DSP, exports and project formats are unchanged. No benchmark yet.
+          This is independent of Image-Line and not an official FL Studio product.
+          '''
+          for path, value in files.items():
+              (root / path).write_text(value, encoding='utf-8', newline='\n')
+              print('Modified:', path)
+          NEON_PATCH_EOF
+          python neon-patch.py .
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: web
+      - name: Install Trunk and Binaryen
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" | tar xz -C /usr/local/bin
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz" | tar xz -C "$RUNNER_TEMP"
+          echo "WASM_OPT=$RUNNER_TEMP/binaryen-${BINARYEN_VERSION}/bin/wasm-opt" >> "$GITHUB_ENV"
+      - run: tools/web-dist.sh --zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NEON-DAW-Web
+          path: target/honeydew-web-*.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  source:
+    if: ${{ inputs.platform == 'source' || inputs.platform == 'all' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_REF }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Apply NEON DAW source modifications
+        shell: bash
+        run: |
+          cat > neon-patch.py <<'NEON_PATCH_EOF'
+          #!/usr/bin/env python3
+          # SPDX-License-Identifier: GPL-3.0-or-later
+          """Apply the NEON DAW fork changes to Honeydew 0.5.6. No network access required."""
+          import argparse
+          from pathlib import Path
+          
+          parser = argparse.ArgumentParser(description=__doc__)
+          parser.add_argument('root', nargs='?', default='.')
+          args = parser.parse_args()
+          root = Path(args.root).resolve()
+          if '[package]\nname = "honeydew"\nversion = "0.5.6"' not in (root / 'Cargo.toml').read_text(encoding='utf-8'):
+              raise SystemExit('Expected Honeydew 0.5.6 source root')
+          
+          # Stage changes in memory, checking every anchor before writing anything.
+          files = {}
+          def change(path, old, new):
+              text = files.get(path)
+              if text is None:
+                  text = (root / path).read_text(encoding='utf-8')
+              if new in text:
+                  return
+              if old not in text:
+                  raise SystemExit(f'Unexpected source: {path}: {old!r}')
+              if text.count(old) != 1:
+                  raise SystemExit(f'Ambiguous anchor in {path}: {old!r}')
+              files[path] = text.replace(old, new, 1)
+          
+          change('src/lib.rs', 'pub const APP_NAME: &str = "Honeydew";', 'pub const APP_NAME: &str = "NEON DAW";')
+          # Avoid taking ownership of the original application's legacy folder on desktop.
+          change('src/lib.rs', 'pub const LEGACY_APP_NAME: &str = "Studio";', 'pub const LEGACY_APP_NAME: &str = "NEON DAW Legacy";')
+          # Preserve all upstream theme definitions and the Classic Gray default.
+          change('src/settings.rs', 'check_updates: true,', 'check_updates: false,')
+          change('src/settings.rs', 'let app_dir = "honeydew";', 'let app_dir = "neon-daw";')
+          change('src/settings.rs', 'let app_dir = "Honeydew";', 'let app_dir = "NEON DAW";')
+          # The migration test constructs the legacy directory explicitly; use the renamed constants.
+          change('src/settings.rs', 'let old = dir.join("Studio");', 'let old = dir.join(crate::LEGACY_APP_NAME);')
+          change('src/settings.rs', 'assert!(dir.join("Honeydew").join("storage.json").is_file());', 'assert!(dir.join(crate::APP_NAME).join("storage.json").is_file());')
+          change('src/update.rs', 'const LATEST: &str = "https://api.github.com/repos/daijro/honeydew/releases/latest";', 'const LATEST: Option<&str> = option_env!("NEON_UPDATE_URL");')
+          change('src/update.rs', 'let found = api::<Release>(LATEST);', '''let found = match LATEST {
+                      Some(url) => api::<Release>(url),
+                      None => Err(io::Error::other("NEON DAW: app updates are not configured; rebuild from your fork.")),
+                  };''')
+          change('src/update.rs', 'pub const CACHE: &str = "update.json";', 'pub const CACHE: &str = "neon-update.json";')
+          change('android/app/build.gradle', "applicationId = 'dev.daijro.honeydew'", "applicationId = 'com.neondaw.studio'")
+          change('android/app/build.gradle', "resValue 'string', 'app_name', 'Honeydew'", "resValue 'string', 'app_name', 'NEON DAW'")
+          change('android/app/build.gradle', "resValue 'string', 'app_name', 'Honeydew Debug'", "resValue 'string', 'app_name', 'NEON DAW Debug'")
+          change('tools/ios-dist.sh', '<key>CFBundleIdentifier</key><string>dev.daijro.honeydew</string>', '<key>CFBundleIdentifier</key><string>com.neondaw.studio</string>')
+          change('tools/ios-dist.sh', '<key>CFBundleName</key><string>Honeydew</string>', '<key>CFBundleName</key><string>NEON DAW</string>')
+          change('tools/ios-dist.sh', '<key>CFBundleDisplayName</key><string>Honeydew</string>', '<key>CFBundleDisplayName</key><string>NEON DAW</string>')
+          change('tools/ios-dist.sh', 'Honeydew uses the microphone to record audio into your songs.', 'NEON DAW uses the microphone to record audio into your songs.')
+          change('index.html', '<title>Honeydew</title>', '<title>NEON DAW</title>')
+          change('index.html', 'Honeydew needs a newer browser:', 'NEON DAW needs a newer browser:')
+          
+          # NEON Performance: mobile-only defaults; settings remain reversible.
+          change('src/settings.rs', '            animations: true,', '            animations: !cfg!(any(target_os = "android", target_os = "ios")),')
+          change('src/settings.rs', '            inertia: true,', '            inertia: !cfg!(any(target_os = "android", target_os = "ios")),')
+          change('src/settings.rs', 'assert!(d.animations && d.inertia);', '''let desktop_defaults = !cfg!(any(target_os = "android", target_os = "ios"));
+                  assert_eq!(d.animations, desktop_defaults);
+                  assert_eq!(d.inertia, desktop_defaults);''')
+          # NEON 120: scheduled mobile UI redraws, independent of animation settings.
+          # Audio processing is unchanged; egui/OS vsync and available CPU determine real FPS.
+          change('src/app.rs', 'let left = (1.0 / 60.0 - begun.elapsed().as_secs_f32()).max(0.0);', 'let left = (1.0 / 120.0 - begun.elapsed().as_secs_f32()).max(0.0);')
+          change('src/app.rs', '/// #172: a phone redraws the playing song at most 60 times a second (not at every refresh of its 120 or 144 Hz screen),', '/// NEON: a phone targets 120 scheduled redraws per second during playback,')
+          change('src/app.rs', '    // The next frame is due a 60th of a second after this one began. egui takes its predicted frame time (a 60th) off\n    // a delay, so a delay of a 60th alone would be none.', '    // The next frame is due 1/120 second after this one began. egui subtracts its predicted frame time\n    // from a requested delay, so compensate for that subtraction.')
+          # Android: request a supported ~120 Hz mode at the current resolution, not a forced overclock.
+          change('android/app/src/main/java/dev/daijro/honeydew/HoneydewActivity.java', '        super.onCreate(state);\n        hideSystemBars();', """        super.onCreate(state);
+                  prefer120Hz();
+                  hideSystemBars();""")
+          change('android/app/src/main/java/dev/daijro/honeydew/HoneydewActivity.java', '    // Wired, USB or Bluetooth headphones.', """    // Prefer a supported 120 Hz mode without changing physical resolution.
+              // The operating system can override this request for power or thermal policy.
+              @SuppressWarnings("deprecation")
+              private void prefer120Hz() {
+                  android.view.Display display = getWindowManager().getDefaultDisplay();
+                  if (display == null) return;
+                  android.view.Display.Mode current = display.getMode();
+                  for (android.view.Display.Mode mode : display.getSupportedModes()) {
+                      if (mode.getPhysicalWidth() == current.getPhysicalWidth()
+                              && mode.getPhysicalHeight() == current.getPhysicalHeight()
+                              && Math.abs(mode.getRefreshRate() - 120.0f) < 1.0f) {
+                          WindowManager.LayoutParams params = getWindow().getAttributes();
+                          params.preferredDisplayModeId = mode.getModeId();
+                          getWindow().setAttributes(params);
+                          return;
+                      }
+                  }
+              }
+          
+              // Wired, USB or Bluetooth headphones.""")
+          # iOS: opt out of the default 60 Hz Core Animation limit on supported ProMotion iPhones.
+          change('tools/ios-dist.sh', '    <key>MinimumOSVersion</key><string>$IPHONEOS_DEPLOYMENT_TARGET</string>', '    <key>CADisableMinimumFrameDurationOnPhone</key><true/>\n    <key>MinimumOSVersion</key><string>$IPHONEOS_DEPLOYMENT_TARGET</string>')
+          
+          files['NEON-CHANGES.md'] = '''# NEON DAW — downstream modification of Honeydew 0.5.6
+          
+          Upstream: https://github.com/daijro/honeydew
+          Baseline commit: f2d8aa2abf9f1349e364bde1d5abd749578ed321
+          Original copyright: The Honeydew contributors and credited third parties.
+          License: GPL-3.0-or-later. See LICENSE and THIRD_PARTY_NOTICES.md.
+          
+          Changes dated 2026-12-06: NEON DAW app display names, Android application ID,
+          iOS bundle ID, original Classic Gray theme and upstream UI, separate desktop settings
+          and control token paths, and opt-in downstream app updater. Upstream sound
+          library endpoints remain available. Internal crate names, native library names,
+          project codecs, audio processing, plugins and original credits are retained.
+          NEON 120 FPS: on Android/iOS new installs default to animations and inertia off,
+          with CPU/RAM meters retained and with a 120 Hz scheduled playback redraw target. Android
+          requests a matching 120 Hz display mode when available; iOS opts into high refresh
+          via its Info.plist. Existing saved settings are honored. Audio rendering,
+          callback buffers, DSP, exports and project formats are unchanged. No benchmark yet.
+          This is independent of Image-Line and not an official FL Studio product.
+          '''
+          for path, value in files.items():
+              (root / path).write_text(value, encoding='utf-8', newline='\n')
+              print('Modified:', path)
+          NEON_PATCH_EOF
+          python neon-patch.py .
+      - name: Archive complete modified source
+        run: |
+          test -f Cargo.toml && test -f LICENSE && test -d vendor && test -d sounds
+          git rev-parse HEAD > SOURCE_COMMIT.txt
+          git add -u
+          git add -f NEON-CHANGES.md neon-patch.py
+          git diff --cached --stat
+          git diff --cached --binary > NEON-DAW.patch
+          tree=$(git write-tree)
+          git archive --format=zip --prefix=neon-daw/ --output=neon-daw-source.zip "$tree"
+          unzip -tq neon-daw-source.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NEON-DAW-full-source
+          path: |
+            neon-daw-source.zip
+            NEON-DAW.patch
+            SOURCE_COMMIT.txt
+          if-no-files-found: error
+          compression-level: 0
